@@ -22,6 +22,7 @@ class WakeWordService : Service() {
     companion object {
         private const val CHANNEL_ID = "jarvis_wake_channel"
         private const val NOTIFICATION_ID = 101
+        private const val MAX_EVENT_HISTORY = 12
     }
 
     override fun onCreate() {
@@ -104,7 +105,23 @@ class WakeWordService : Service() {
                     },
                     { event ->
                         handler.post {
-                            saveStatus("Realtime: $event")
+                            recordEvent(event)
+                            // Important state changes also become the visible
+                            // status so the user always sees why we stalled.
+                            val display = event.substringAfter("Realtime: ", event)
+                            when {
+                                display.startsWith("Signaling: HAVE_LOCAL_OFFER") ->
+                                    saveStatus("Waiting for OpenAI SDP answer…")
+                                display.startsWith("Signaling: STABLE") ->
+                                    saveStatus("Signaling complete (STABLE)")
+                                display.startsWith("ICE connection: CONNECTED") ->
+                                    saveStatus("Voice connection established")
+                                display.startsWith("Data channel [oai-events]: OPEN") ->
+                                    saveStatus("JARVIS is listening — speak now")
+                                display.startsWith("ICE connection: FAILED") ->
+                                    saveStatus("Voice connection failed (ICE)")
+                                else -> saveStatus(display)
+                            }
                         }
                     }
                 )
@@ -112,11 +129,8 @@ class WakeWordService : Service() {
                 realtime?.fetchRealtimeToken(accessToken) { ephemeralToken ->
                     handler.post {
                         if (ephemeralToken.isNullOrBlank()) {
-                            stopRealtime()
-                            handler.postDelayed({
-                                sessionActive = false
-                                startWakeDetection()
-                            }, 4000)
+                            // failSession already reported via onStatus from client
+                            failSession("Could not obtain Realtime token — see status")
                             return@post
                         }
 
@@ -126,27 +140,40 @@ class WakeWordService : Service() {
                             realtime?.createOffer { offer ->
                                 handler.post {
                                     if (offer.isNullOrBlank()) {
-                                        val diagnostic = getSharedPreferences("jarvis_status", MODE_PRIVATE)
-                                            .getString("status", null)
-                                        failSession(diagnostic?.takeIf { it.startsWith("ICE TIMEOUT:") }
-                                            ?: "Failed to create SDP offer")
+                                        val diagnostic = getSharedPreferences(
+                                            "jarvis_status", MODE_PRIVATE
+                                        ).getString("status", null)
+                                        failSession(
+                                            diagnostic?.takeIf { it.isNotBlank() }
+                                                ?: "Failed to create SDP offer"
+                                        )
                                         return@post
                                     }
 
-                                    realtime?.connectToOpenAI(ephemeralToken, offer) { connected, error ->
+                                    realtime?.connectToOpenAI(ephemeralToken, offer) {
+                                            connected, error ->
                                         handler.post {
                                             if (connected) {
-                                                saveStatus("JARVIS Realtime connected. Speak now.")
-                                                showWakeNotification("Realtime conversation active")
+                                                saveStatus(
+                                                    "JARVIS Realtime connected. Speak now."
+                                                )
+                                                showWakeNotification(
+                                                    "Realtime conversation active"
+                                                )
                                             } else {
-                                                failSession(error ?: "Realtime connection failed")
+                                                failSession(
+                                                    error ?: "Realtime connection failed"
+                                                )
                                             }
                                         }
                                     }
                                 }
                             }
                         } catch (e: Exception) {
-                            failSession("WebRTC setup error: ${e.javaClass.simpleName}: ${e.message}")
+                            failSession(
+                                "WebRTC setup error: " +
+                                "${e.javaClass.simpleName}: ${e.message}"
+                            )
                         }
                     }
                 }
@@ -155,6 +182,26 @@ class WakeWordService : Service() {
         } catch (e: Exception) {
             failSession("Authentication error: ${e.message}")
         }
+    }
+
+    /**
+     * Appends a realtime event to the rolling history.
+     * (Previous version split/joined on the literal two-character string "\n"
+     * instead of an actual newline, which garbled the log.)
+     */
+    private fun recordEvent(event: String) {
+        val prefs = getSharedPreferences("jarvis_status", MODE_PRIVATE)
+        val history = prefs.getString("realtime_events", "")
+            .orEmpty()
+            .split("\n")                       // real newline, not "\\n"
+            .filter { it.isNotBlank() }
+        prefs.edit()
+            .putString(
+                "realtime_events",
+                (history + event).takeLast(MAX_EVENT_HISTORY).joinToString("\n")
+            )
+            .putString("status", "Realtime: $event")
+            .apply()
     }
 
     private fun failSession(message: String) {
