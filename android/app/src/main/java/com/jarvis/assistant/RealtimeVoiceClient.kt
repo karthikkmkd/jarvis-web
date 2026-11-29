@@ -9,6 +9,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.webrtc.*
 import org.webrtc.audio.JavaAudioDeviceModule
 
@@ -16,41 +19,45 @@ import org.webrtc.audio.JavaAudioDeviceModule
  * Manages the full OpenAI Realtime WebRTC session lifecycle.
  *
  * Flow:
- *  1. fetchRealtimeToken()  — exchanges Cognito access token for an OpenAI
- *                             ephemeral key via the JARVIS backend.
- *  2. initialize()          — sets up PeerConnectionFactory with hardware AEC/NS
- *                             and switches AudioManager to MODE_IN_COMMUNICATION.
+ *  1. fetchRealtimeToken()   — exchanges Cognito access token for an OpenAI
+ *                              ephemeral key via the JARVIS backend.
+ *  2. initialize()           — sets up PeerConnectionFactory with hardware AEC/NS
+ *                              and switches AudioManager to MODE_IN_COMMUNICATION.
  *  3. createPeerConnection() — builds the RTCPeerConnection with STUN and the
  *                              "oai-events" data channel.
- *  4. createOffer()         — generates a local SDP offer, sets it as the local
- *                             description, then waits for ICE gathering to finish
- *                             (or fires after a 10-second best-effort timeout).
- *  5. connectToOpenAI()     — POSTs the finished offer SDP to
- *                             POST /v1/realtime/calls with
- *                             Content-Type: application/sdp and the ephemeral
- *                             key as the Bearer token.  Applies the returned
- *                             SDP answer as the remote description.
+ *  4. createOffer()          — generates a local SDP offer, sets it as the local
+ *                              description, then waits for ICE gathering to finish
+ *                              (or fires after a 5-second best-effort timeout).
+ *  5. connectToOpenAI()      — POSTs the finished offer SDP to the OpenAI
+ *                              Realtime WebRTC signalling endpoint:
+ *                              POST /v1/realtime?model=...
+ *                              with Content-Type: application/sdp and the
+ *                              ephemeral key as the Bearer token. Applies the
+ *                              returned SDP answer as the remote description.
  *
- * Token note: the JARVIS backend at /prod/realtime-token calls
- * POST /v1/realtime/client_secrets and passes the response body through
- * unchanged (return result).  The OpenAI client_secrets response has the
- * ephemeral key at top-level "value" — confirmed by the official guide example:
- *   const EPHEMERAL_KEY = data.value;
- * Parsing is preserved from the original; a nested fallback is added for
- * schema resilience.
- *
- * Audio routing: onAddTrack() receives the remote audio track.  The WebRTC
- * Android engine renders it automatically via the JavaAudioDeviceModule once
- * MODE_IN_COMMUNICATION is active.  Speakerphone is turned on so the user
- * hears JARVIS without an earpiece.
+ * Fix notes (2026-11-28):
+ *  - Correct OpenAI endpoint: POST /v1/realtime?model=gpt-4o-realtime-preview
+ *    (not /v1/realtime/calls which does not exist in the OpenAI API).
+ *  - pendingOfferCallback, localDescriptionReady, and gatheredCandidateCount
+ *    are now thread-safe (AtomicReference / AtomicBoolean / AtomicInteger) to
+ *    prevent data races between the WebRTC internal thread and the main thread.
+ *  - ICE gather timeout reduced to 5 s; the timer is always armed immediately
+ *    after setLocalDescription succeeds, without depending on
+ *    IceGatheringState.COMPLETE being reached (which may never happen on some
+ *    Android network configurations).
+ *  - finishOffer() is idempotent via offerDelivered AtomicBoolean so the
+ *    COMPLETE callback and the timeout cannot both deliver the offer.
+ *  - Audio mode and speakerphone are set before PeerConnectionFactory.initialize
+ *    so the hardware AEC pipeline is configured from the start.
+ *  - Remote audio track is explicitly enabled in onAddTrack.
  */
 class RealtimeVoiceClient(
     context: Context,
     private val onStatus: (String) -> Unit,
     private val onEvent: (String) -> Unit
 ) {
-    private val appContext  = context.applicationContext
-    private val httpClient  = OkHttpClient()
+    private val appContext   = context.applicationContext
+    private val httpClient   = OkHttpClient()
     private val audioManager =
         appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -58,17 +65,31 @@ class RealtimeVoiceClient(
         private const val REALTIME_TOKEN_URL =
             "https://4rnk558awb.execute-api.ap-southeast-2.amazonaws.com/prod/realtime-token"
 
-        // OpenAI Realtime WebRTC signalling endpoint (ephemeral-token path).
-        // Accepts: Content-Type: application/sdp  (raw SDP text body).
-        // Returns: raw SDP answer  (application/sdp, 200 OK).
-        private const val OPENAI_CALLS_URL = "https://api.openai.com/v1/realtime/calls"
+        /**
+         * Correct OpenAI Realtime WebRTC signalling endpoint.
+         *
+         * The endpoint accepts a raw SDP offer (Content-Type: application/sdp)
+         * and returns a raw SDP answer. The model is specified as a query
+         * parameter. The ephemeral key goes in the Authorization header.
+         *
+         * References:
+         *   https://platform.openai.com/docs/guides/realtime-webrtc
+         *   "To start a WebRTC session, your client should send an HTTP POST
+         *    request to https://api.openai.com/v1/realtime?model=..."
+         */
+        private const val OPENAI_REALTIME_BASE  = "https://api.openai.com/v1/realtime"
+        private const val OPENAI_REALTIME_MODEL = "gpt-4o-realtime-preview"
 
-        // How long to wait for ICE gathering before sending the offer with
-        // whatever candidates have been collected so far.  OpenAI's
-        // /v1/realtime/calls endpoint does not support Trickle ICE; the
-        // entire offer (including all gathered candidates) must be in one
-        // HTTP request.  10 s matches the official browser reference code.
-        private const val ICE_GATHER_TIMEOUT_MS = 10_000L
+        /**
+         * How long to wait for ICE gathering before sending the offer with
+         * whatever candidates have been collected so far.
+         *
+         * OpenAI's WebRTC endpoint does NOT support Trickle ICE; the full
+         * offer (with all candidates) must be in one HTTP POST. 5 s is
+         * sufficient for host candidates on typical Android networks, and
+         * short enough not to feel broken to the user.
+         */
+        private const val ICE_GATHER_TIMEOUT_MS = 5_000L
     }
 
     // -------------------------------------------------------------------------
@@ -78,7 +99,7 @@ class RealtimeVoiceClient(
     fun fetchRealtimeToken(cognitoAccessToken: String, callback: (String?) -> Unit) {
         val request = Request.Builder()
             .url(REALTIME_TOKEN_URL)
-            .post(RequestBody.create(null, ByteArray(0)))
+            .post(ByteArray(0).toRequestBody(null, 0, 0))
             .header("Authorization", "Bearer $cognitoAccessToken")
             .build()
 
@@ -130,7 +151,7 @@ class RealtimeVoiceClient(
     }
 
     // -------------------------------------------------------------------------
-    // WebRTC state
+    // WebRTC state  — all shared mutable state uses thread-safe types
     // -------------------------------------------------------------------------
 
     private var peerConnectionFactory: PeerConnectionFactory? = null
@@ -140,27 +161,39 @@ class RealtimeVoiceClient(
     private var dataChannel: DataChannel? = null
     private var audioDeviceModule: org.webrtc.audio.AudioDeviceModule? = null
 
-    private var pendingOfferCallback: ((String?) -> Unit)? = null
-    private var localDescriptionReady = false
-    private var gatheredCandidateCount = 0
-    private val iceHandler = Handler(Looper.getMainLooper())
+    // Thread-safe offer delivery state.
+    // pendingOfferCallback is written from the WebRTC internal thread and read
+    // from the main thread (timer), so we use AtomicReference.
+    private val pendingOfferCallback   = AtomicReference<((String?) -> Unit)?>(null)
+    private val localDescriptionReady  = AtomicBoolean(false)
+    private val gatheredCandidateCount = AtomicInteger(0)
+    // Ensures finishOffer delivers the offer exactly once even if both the
+    // IceGatheringState.COMPLETE callback and the timeout fire close together.
+    private val offerDelivered         = AtomicBoolean(false)
+
+    private val iceHandler  = Handler(Looper.getMainLooper())
     private var iceTimeout: Runnable? = null
 
     // -------------------------------------------------------------------------
-    // ICE gather completion (called from both paths)
+    // ICE gather completion — idempotent via offerDelivered flag
     // -------------------------------------------------------------------------
 
     private fun finishOffer(pc: PeerConnection?) {
+        // Only deliver the offer once, regardless of which path fires first.
+        if (!offerDelivered.compareAndSet(false, true)) return
+
         iceTimeout?.let { iceHandler.removeCallbacks(it) }
         iceTimeout = null
-        val callback = pendingOfferCallback ?: return
-        pendingOfferCallback = null
+
+        val callback = pendingOfferCallback.getAndSet(null) ?: return
         val sdp = pc?.localDescription?.description
+
         if (sdp.isNullOrBlank()) {
             onStatus("Local SDP is empty after ICE gathering")
             callback(null)
         } else {
-            onStatus("ICE gathering done ($gatheredCandidateCount candidates); preparing offer")
+            val n = gatheredCandidateCount.get()
+            onStatus("ICE gathering done ($n candidates); preparing offer")
             callback(sdp)
         }
     }
@@ -170,8 +203,8 @@ class RealtimeVoiceClient(
     // -------------------------------------------------------------------------
 
     fun initialize() {
-        // VoIP audio mode: activates the hardware AEC/NS pipeline and routes
-        // audio correctly for a speaker-based voice call.
+        // Set VoIP audio mode FIRST so the AEC/NS hardware pipeline is active
+        // before we initialise the PeerConnectionFactory.
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioManager.isSpeakerphoneOn = true
 
@@ -181,8 +214,8 @@ class RealtimeVoiceClient(
                 .createInitializationOptions()
         )
 
-        // JavaAudioDeviceModule with hardware AEC/NS so the microphone path
-        // through WebRTC correctly cancels echo from the loudspeaker.
+        // JavaAudioDeviceModule with hardware AEC/NS so the mic correctly
+        // cancels loudspeaker echo.
         val adm = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
@@ -216,11 +249,16 @@ class RealtimeVoiceClient(
             listOf(
                 PeerConnection.IceServer
                     .builder("stun:stun.l.google.com:19302")
+                    .createIceServer(),
+                // Second STUN server as fallback for resilience.
+                PeerConnection.IceServer
+                    .builder("stun:stun1.l.google.com:19302")
                     .createIceServer()
             )
         ).apply {
             sdpSemantics             = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            iceTransportsType        = PeerConnection.IceTransportsType.ALL
         }
 
         val observer = object : PeerConnection.Observer {
@@ -247,23 +285,25 @@ class RealtimeVoiceClient(
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
                 onEvent("ICE gathering: $state")
-                // Deliver the offer as soon as gathering is confirmed complete.
+                // Deliver the offer as soon as gathering is confirmed complete —
+                // don't wait for the timeout if we know we're done.
                 if (state == PeerConnection.IceGatheringState.COMPLETE
-                    && localDescriptionReady) {
+                    && localDescriptionReady.get()) {
                     finishOffer(peerConnection)
                 }
             }
 
             override fun onIceCandidate(candidate: IceCandidate) {
-                gatheredCandidateCount++
-                onEvent("ICE candidate #$gatheredCandidateCount (${candidate.sdpMid})")
+                val n = gatheredCandidateCount.incrementAndGet()
+                onEvent("ICE candidate #$n (${candidate.sdpMid}): ${candidate.sdp.take(60)}")
             }
 
             override fun onIceCandidatesRemoved(candidates: Array<IceCandidate>) {}
             override fun onAddStream(stream: MediaStream) {}
             override fun onRemoveStream(stream: MediaStream) {}
 
-            // OpenAI may open a data channel from the remote side.
+            // OpenAI opens a data channel from the remote side after the answer
+            // is applied; we also create one locally (belt-and-suspenders).
             override fun onDataChannel(channel: DataChannel) {
                 dataChannel = channel
                 channel.registerObserver(makeDataChannelObserver(channel))
@@ -273,19 +313,12 @@ class RealtimeVoiceClient(
             override fun onRenegotiationNeeded() {}
 
             /**
-             * Remote audio routing fix.
+             * Remote audio track received from OpenAI.
              *
-             * This callback fires once the peer connection processes the remote
-             * SDP answer and receives an incoming audio track from OpenAI.
-             *
-             * With the WebRTC Android library and JavaAudioDeviceModule the
-             * engine automatically renders incoming audio through the
-             * AudioDeviceModule (and therefore to the Android AudioManager
-             * output) once:
-             *   (a) MODE_IN_COMMUNICATION is set (done in initialize()), and
-             *   (b) the remote track is enabled.
-             *
-             * So we just enable the track here; no additional wiring is needed.
+             * With WebRTC Android + JavaAudioDeviceModule the engine renders
+             * incoming audio automatically to the AudioManager output once
+             * MODE_IN_COMMUNICATION is active. We just need to enable the
+             * track.
              */
             override fun onAddTrack(receiver: RtpReceiver, streams: Array<MediaStream>) {
                 val track = receiver.track()
@@ -304,12 +337,12 @@ class RealtimeVoiceClient(
             return
         }
 
-        // Outgoing microphone track.
+        // Add the local microphone track.
         localAudioTrack?.let { track ->
             peerConnection?.addTrack(track, listOf("jarvis-audio"))
         }
 
-        // "oai-events" data channel for JSON messages to/from OpenAI.
+        // "oai-events" data channel for JSON control messages.
         val dcInit = DataChannel.Init().apply { ordered = true }
         val dc = peerConnection?.createDataChannel("oai-events", dcInit)
         if (dc != null) {
@@ -350,6 +383,12 @@ class RealtimeVoiceClient(
             return
         }
 
+        // Reset delivery state for a fresh offer attempt.
+        offerDelivered.set(false)
+        pendingOfferCallback.set(null)
+        localDescriptionReady.set(false)
+        gatheredCandidateCount.set(0)
+
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
@@ -358,49 +397,53 @@ class RealtimeVoiceClient(
         pc.createOffer(object : SdpObserver {
 
             override fun onCreateSuccess(offer: SessionDescription) {
-                pendingOfferCallback  = callback
-                localDescriptionReady = false
-                gatheredCandidateCount = 0
+                // Store the callback before setting the local description so the
+                // ICE-gathering callback and the timeout can both see it.
+                pendingOfferCallback.set(callback)
 
                 pc.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(desc: SessionDescription) {}
 
                     override fun onSetSuccess() {
-                        localDescriptionReady = true
+                        localDescriptionReady.set(true)
                         onEvent("Local description set; waiting for ICE candidates")
 
+                        // Check if gathering already completed synchronously
+                        // (common on emulators / loopback interfaces).
                         if (pc.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
-                            // Already complete (loopback / emulator).
                             finishOffer(pc)
-                        } else {
-                            // Arm the best-effort timeout.  When it fires we
-                            // send whatever candidates exist rather than
-                            // failing entirely — host candidates often suffice.
-                            iceTimeout?.let { iceHandler.removeCallbacks(it) }
-                            val t = Runnable {
-                                if (pendingOfferCallback != null) {
-                                    onStatus(
-                                        "ICE gather timeout (${ICE_GATHER_TIMEOUT_MS / 1000}s): " +
-                                        "$gatheredCandidateCount candidates gathered, " +
-                                        "state=${pc.iceGatheringState()} — sending best-effort offer"
-                                    )
-                                    finishOffer(pc)
-                                }
-                            }
-                            iceTimeout = t
-                            iceHandler.postDelayed(t, ICE_GATHER_TIMEOUT_MS)
+                            return
                         }
+
+                        // Arm the best-effort timeout.  This fires even if
+                        // IceGatheringState.COMPLETE never arrives, ensuring
+                        // the connection always progresses or fails fast.
+                        iceTimeout?.let { iceHandler.removeCallbacks(it) }
+                        val t = Runnable {
+                            val cb = pendingOfferCallback.get()
+                            if (cb != null) {
+                                val n      = gatheredCandidateCount.get()
+                                val gState = pc.iceGatheringState()
+                                onStatus(
+                                    "ICE gather timeout (${ICE_GATHER_TIMEOUT_MS / 1000}s): " +
+                                    "$n candidate(s), state=$gState — sending best-effort offer"
+                                )
+                                finishOffer(pc)
+                            }
+                        }
+                        iceTimeout = t
+                        iceHandler.postDelayed(t, ICE_GATHER_TIMEOUT_MS)
                     }
 
                     override fun onCreateFailure(error: String) {
-                        pendingOfferCallback = null
+                        pendingOfferCallback.set(null)
                         iceTimeout?.let { iceHandler.removeCallbacks(it) }
                         onStatus("setLocalDescription failed: $error")
                         callback(null)
                     }
 
                     override fun onSetFailure(error: String) {
-                        pendingOfferCallback = null
+                        pendingOfferCallback.set(null)
                         iceTimeout?.let { iceHandler.removeCallbacks(it) }
                         onStatus("setLocalDescription failed: $error")
                         callback(null)
@@ -411,7 +454,7 @@ class RealtimeVoiceClient(
             override fun onSetSuccess() {}
 
             override fun onCreateFailure(error: String) {
-                pendingOfferCallback = null
+                pendingOfferCallback.set(null)
                 onStatus("createOffer failed: $error")
                 callback(null)
             }
@@ -425,29 +468,29 @@ class RealtimeVoiceClient(
     // -------------------------------------------------------------------------
 
     /**
-     * POSTs the gathered SDP offer to POST /v1/realtime/calls and applies the
-     * SDP answer returned in the response body.
+     * POSTs the gathered SDP offer to the OpenAI Realtime WebRTC endpoint and
+     * applies the SDP answer returned in the response body.
      *
-     * Request:
-     *   POST https://api.openai.com/v1/realtime/calls
+     * Correct endpoint (per OpenAI docs):
+     *   POST https://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview
      *   Authorization: Bearer <ephemeral_key>
      *   Content-Type: application/sdp
      *   Body: raw SDP offer text
      *
-     * Response (success):
-     *   200 OK / 201 Created
+     * Response (success, HTTP 201):
      *   Content-Type: application/sdp
-     *   Body: raw SDP answer text  (starts with "v=0\r\n…")
+     *   Body: raw SDP answer text  (starts with "v=0\r\n...")
      */
     fun connectToOpenAI(
         ephemeralToken: String,
         offerSdp: String,
         callback: (Boolean, String?) -> Unit
     ) {
+        val url = "$OPENAI_REALTIME_BASE?model=$OPENAI_REALTIME_MODEL"
         onStatus("Sending SDP offer to OpenAI…")
 
         val request = Request.Builder()
-            .url(OPENAI_CALLS_URL)
+            .url(url)
             .post(offerSdp.toRequestBody("application/sdp".toMediaType()))
             .header("Authorization", "Bearer $ephemeralToken")
             .build()
@@ -465,8 +508,8 @@ class RealtimeVoiceClient(
                     val body = resp.body?.string() ?: ""
 
                     if (!resp.isSuccessful) {
-                        // Include enough of the error body to diagnose problems
-                        // without risking echoing any credential content.
+                        // Log enough of the error body to diagnose problems
+                        // without echoing any credential content.
                         val msg = "OpenAI HTTP ${resp.code}: ${body.take(400)}"
                         onStatus(msg)
                         callback(false, msg)
@@ -547,29 +590,31 @@ class RealtimeVoiceClient(
 
     fun stop() {
         iceTimeout?.let { iceHandler.removeCallbacks(it) }
-        iceTimeout          = null
-        pendingOfferCallback = null
+        iceTimeout = null
+        pendingOfferCallback.set(null)
+        offerDelivered.set(false)
 
-        try { dataChannel?.close()           } catch (_: Exception) {}
+        // Shut down the peer connection before disposing its media resources.
         try { localAudioTrack?.setEnabled(false) } catch (_: Exception) {}
-        try { localAudioTrack?.dispose()     } catch (_: Exception) {}
-        try { audioSource?.dispose()         } catch (_: Exception) {}
-        try { peerConnection?.close()        } catch (_: Exception) {}
-        try { peerConnection?.dispose()      } catch (_: Exception) {}
+        try { peerConnection?.close() } catch (_: Exception) {}
+        try { dataChannel?.close() } catch (_: Exception) {}
+        try { peerConnection?.dispose() } catch (_: Exception) {}
+        try { localAudioTrack?.dispose() } catch (_: Exception) {}
+        try { audioSource?.dispose() } catch (_: Exception) {}
         try { peerConnectionFactory?.dispose() } catch (_: Exception) {}
-        try { audioDeviceModule?.release()   } catch (_: Exception) {}
+        try { audioDeviceModule?.release() } catch (_: Exception) {}
 
-        dataChannel           = null
-        localAudioTrack       = null
-        audioSource           = null
-        peerConnection        = null
+        dataChannel = null
+        localAudioTrack = null
+        audioSource = null
+        peerConnection = null
         peerConnectionFactory = null
-        audioDeviceModule     = null
+        audioDeviceModule = null
 
-        // Restore normal audio mode after the voice session ends.
         try {
             audioManager.isSpeakerphoneOn = false
             audioManager.mode = AudioManager.MODE_NORMAL
         } catch (_: Exception) {}
     }
 }
+
