@@ -120,6 +120,7 @@ class WakeWordService : Service() {
                                     saveStatus("JARVIS is listening — speak now")
                                 display.startsWith("ICE connection: FAILED") ->
                                     saveStatus("Voice connection failed (ICE)")
+                                display.startsWith("Signaling: CLOSED") -> Unit
                                 else -> saveStatus(display)
                             }
                         }
