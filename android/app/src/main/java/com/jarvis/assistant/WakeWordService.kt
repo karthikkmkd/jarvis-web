@@ -15,6 +15,7 @@ class WakeWordService : Service() {
 
     private var detector: OpenWakeWord? = null
     private var realtime: RealtimeVoiceClient? = null
+    private var geminiSession: GeminiVoiceSession? = null
     private var authService: AuthorizationService? = null
     private val handler = Handler(Looper.getMainLooper())
     private var sessionActive = false
@@ -71,117 +72,34 @@ class WakeWordService : Service() {
     }
 
     private fun startRealtime() {
-        val savedState = getSharedPreferences("jarvis_auth", MODE_PRIVATE)
-            .getString("authState", null)
-
-        if (savedState.isNullOrBlank()) {
-            failSession("Please login to JARVIS first.")
-            return
-        }
-
         try {
-            val authState = AuthState.jsonDeserialize(savedState)
-
-            authState.performActionWithFreshTokens(authService!!) {
-                    accessToken, _, exception ->
-
-                getSharedPreferences("jarvis_auth", MODE_PRIVATE)
-                    .edit()
-                    .putString("authState", authState.jsonSerializeString())
-                    .apply()
-
-                if (exception != null || accessToken.isNullOrBlank()) {
-                    failSession("Authentication failed. Please login again.")
-                    return@performActionWithFreshTokens
-                }
-
-                realtime = RealtimeVoiceClient(
-                    this,
-                    { status ->
-                        handler.post {
-                            saveStatus(status)
-                            showWakeNotification(status)
-                        }
-                    },
-                    { event ->
-                        handler.post {
-                            recordEvent(event)
-                            // Important state changes also become the visible
-                            // status so the user always sees why we stalled.
-                            val display = event.substringAfter("Realtime: ", event)
-                            when {
-                                display.startsWith("Signaling: HAVE_LOCAL_OFFER") ->
-                                    saveStatus("Waiting for OpenAI SDP answer…")
-                                display.startsWith("Signaling: STABLE") ->
-                                    saveStatus("Signaling complete (STABLE)")
-                                display.startsWith("ICE connection: CONNECTED") ->
-                                    saveStatus("Voice connection established")
-                                display.startsWith("Data channel [oai-events]: OPEN") ->
-                                    saveStatus("JARVIS is listening — speak now")
-                                display.startsWith("ICE connection: FAILED") ->
-                                    saveStatus("Voice connection failed (ICE)")
-                                display.startsWith("Signaling: CLOSED") -> Unit
-                                else -> saveStatus(display)
-                            }
-                        }
-                    }
-                )
-
-                realtime?.fetchRealtimeToken(accessToken) { ephemeralToken ->
+            geminiSession = GeminiVoiceSession(
+                this,
+                authService!!,
+                { status ->
                     handler.post {
-                        if (ephemeralToken.isNullOrBlank()) {
-                            // failSession already reported via onStatus from client
-                            failSession("Could not obtain Realtime token — see status")
-                            return@post
-                        }
-
-                        try {
-                            realtime?.initialize()
-                            realtime?.createPeerConnection()
-                            realtime?.createOffer { offer ->
-                                handler.post {
-                                    if (offer.isNullOrBlank()) {
-                                        val diagnostic = getSharedPreferences(
-                                            "jarvis_status", MODE_PRIVATE
-                                        ).getString("status", null)
-                                        failSession(
-                                            diagnostic?.takeIf { it.isNotBlank() }
-                                                ?: "Failed to create SDP offer"
-                                        )
-                                        return@post
-                                    }
-
-                                    realtime?.connectToOpenAI(ephemeralToken, offer) {
-                                            connected, error ->
-                                        handler.post {
-                                            if (connected) {
-                                                saveStatus(
-                                                    "JARVIS Realtime connected. Speak now."
-                                                )
-                                                showWakeNotification(
-                                                    "Realtime conversation active"
-                                                )
-                                            } else {
-                                                failSession(
-                                                    error ?: "Realtime connection failed"
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            failSession(
-                                "WebRTC setup error: " +
-                                "${e.javaClass.simpleName}: ${e.message}"
-                            )
-                        }
+                        saveStatus(status)
+                        showWakeNotification(status)
+                    }
+                },
+                {
+                    handler.post {
+                        geminiSession?.stop()
+                        geminiSession = null
+                        sessionActive = false
+                        saveStatus("JARVIS ready. Say Hey JARVIS.")
+                        startWakeDetection()
+                    }
+                },
+                { error ->
+                    handler.post {
+                        failSession(error)
                     }
                 }
-            }
-
+            )
+            geminiSession?.start()
         } catch (e: Exception) {
-            failSession("Authentication error: ${e.message}")
+            failSession("Gemini voice error: ${e.message}")
         }
     }
 
