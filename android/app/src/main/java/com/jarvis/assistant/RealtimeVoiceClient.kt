@@ -1,5 +1,6 @@
 package com.jarvis.assistant
 
+import android.util.Log
 import android.content.Context
 import android.media.AudioManager
 import android.os.Handler
@@ -498,6 +499,7 @@ class RealtimeVoiceClient(
         httpClient.newCall(request).enqueue(object : Callback {
 
             override fun onFailure(call: Call, e: IOException) {
+                Log.e("JARVIS_REALTIME", "OpenAI network request failed", e)
                 val msg = "Network error contacting OpenAI: ${e.message}"
                 onStatus(msg)
                 callback(false, msg)
@@ -510,6 +512,7 @@ class RealtimeVoiceClient(
                     if (!resp.isSuccessful) {
                         // Log enough of the error body to diagnose problems
                         // without echoing any credential content.
+                        Log.e("JARVIS_REALTIME", "OpenAI HTTP ${resp.code}: ${body.take(400)}")
                         val msg = "OpenAI HTTP ${resp.code}: ${body.take(400)}"
                         onStatus(msg)
                         callback(false, msg)
@@ -525,6 +528,7 @@ class RealtimeVoiceClient(
 
                     // A valid SDP answer always starts with the version line.
                     if (!body.trimStart().startsWith("v=")) {
+                        Log.e("JARVIS_REALTIME", "Invalid SDP response: ${body.take(120)}")
                         val msg = "Response is not an SDP answer: ${body.take(120)}"
                         onStatus(msg)
                         callback(false, msg)
@@ -551,6 +555,7 @@ class RealtimeVoiceClient(
                         override fun onCreateFailure(error: String) {}
 
                         override fun onSetFailure(error: String) {
+                            Log.e("JARVIS_REALTIME", "setRemoteDescription failed: $error")
                             val msg = "setRemoteDescription failed: $error"
                             onStatus(msg)
                             callback(false, msg)
