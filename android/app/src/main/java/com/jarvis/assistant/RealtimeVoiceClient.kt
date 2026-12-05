@@ -486,7 +486,7 @@ class RealtimeVoiceClient(
         offerSdp: String,
         callback: (Boolean, String?) -> Unit
     ) {
-        val url = "$OPENAI_REALTIME_BASE?model=$OPENAI_REALTIME_MODEL"
+        val url = "$OPENAI_REALTIME_BASE/calls"
         onStatus("Sending SDP offer to OpenAI…")
 
         val request = Request.Builder()
