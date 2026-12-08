@@ -84,11 +84,7 @@ class WakeWordService : Service() {
                 },
                 {
                     handler.post {
-                        geminiSession?.stop()
-                        geminiSession = null
-                        sessionActive = false
-                        saveStatus("JARVIS ready. Say Hey JARVIS.")
-                        startWakeDetection()
+                        saveStatus("JARVIS conversation active.")
                     }
                 },
                 { error ->
