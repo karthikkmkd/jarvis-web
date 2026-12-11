@@ -130,6 +130,8 @@ class WakeWordService : Service() {
     }
 
     private fun stopRealtime() {
+        geminiSession?.stop()
+        geminiSession = null
         realtime?.stop()
         realtime = null
     }
