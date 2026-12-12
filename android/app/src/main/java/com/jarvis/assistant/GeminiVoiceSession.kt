@@ -30,13 +30,10 @@ class GeminiVoiceSession(
 ) {
     companion object {
         private const val TAG = "GeminiVoiceSession"
-
         private const val TOKEN_URL =
             "https://4rnk558awb.execute-api.ap-southeast-2.amazonaws.com/prod/live-token"
-
         private const val WS_URL =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained"
-
         private const val INPUT_RATE = 16000
         private const val OUTPUT_RATE = 24000
         private const val FRAME_BYTES = 3200
@@ -73,15 +70,15 @@ class GeminiVoiceSession(
 
     fun start() {
         if (!active.compareAndSet(false, true)) return
-
         Log.i(TAG, "Starting Gemini Live session")
         onStatus("Connecting to JARVIS Live...")
         getFreshAccessToken()
     }
 
     private fun getFreshAccessToken() {
-        val saved = context.getSharedPreferences("jarvis_auth", Context.MODE_PRIVATE)
-            .getString("authState", null)
+        val saved = context.getSharedPreferences(
+            "jarvis_auth", Context.MODE_PRIVATE
+        ).getString("authState", null)
 
         if (saved.isNullOrBlank()) {
             fail("Please login to JARVIS again.")
@@ -90,12 +87,10 @@ class GeminiVoiceSession(
 
         try {
             val state = AuthState.jsonDeserialize(saved)
-
             state.performActionWithFreshTokens(authService) { accessToken, _, exception ->
-                context.getSharedPreferences("jarvis_auth", Context.MODE_PRIVATE)
-                    .edit()
-                    .putString("authState", state.jsonSerializeString())
-                    .apply()
+                context.getSharedPreferences(
+                    "jarvis_auth", Context.MODE_PRIVATE
+                ).edit().putString("authState", state.jsonSerializeString()).apply()
 
                 if (!active.get()) return@performActionWithFreshTokens
 
@@ -132,7 +127,6 @@ class GeminiVoiceSession(
             override fun onResponse(call: Call, response: Response) {
                 response.use {
                     if (!active.get()) return
-
                     val body = it.body?.string().orEmpty()
 
                     if (!it.isSuccessful) {
@@ -143,9 +137,7 @@ class GeminiVoiceSession(
 
                     try {
                         val token = JSONObject(body).optString("token")
-
                         if (token.isBlank()) {
-                            Log.e(TAG, "Live token response did not contain a token")
                             fail("JARVIS received an empty Live token.")
                         } else {
                             Log.i(TAG, "Live token received")
@@ -169,51 +161,62 @@ class GeminiVoiceSession(
             .build()
 
         socket = client.newWebSocket(request, object : WebSocketListener() {
-
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!active.get()) {
                     webSocket.close(1000, "Session stopped")
                     return
                 }
 
-                Log.i(TAG, "Gemini WebSocket opened")
+                Log.i(TAG, "Gemini WebSocket opened; HTTP=${response.code}")
+                Log.i(TAG, "Gemini response headers: ${response.headers}")
 
                 val setup = JSONObject()
-                    .put(
-                        "setup",
-                        JSONObject().put("model", "models/gemini-3.8-live")
-                    )
+                    .put("setup", JSONObject().put(
+                        "model", "models/gemini-3.8-live"
+                    ))
 
-                val sent = webSocket.send(setup.toString())
+                val setupJson = setup.toString()
+                Log.i(TAG, "Sending Gemini setup: $setupJson")
+
+                val sent = webSocket.send(setupJson)
+                Log.i(
+                    TAG,
+                    "Gemini setup queued=$sent, queueSize=${webSocket.queueSize()}"
+                )
 
                 if (!sent) {
-                    Log.e(TAG, "Could not send Gemini setup message")
                     fail("Could not send Gemini Live setup message.")
                     return
                 }
 
                 handler.removeCallbacks(setupTimeoutRunnable)
                 handler.postDelayed(setupTimeoutRunnable, SETUP_TIMEOUT_MS)
-
                 postStatus("Setting up JARVIS voice...")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!active.get()) return
 
+                Log.i(
+                    TAG,
+                    "Gemini TEXT frame (${text.length} chars): ${text.take(4000)}"
+                )
+
                 try {
-                    val message = JSONObject(text)
-
-                    Log.d(
-                        TAG,
-                        "Gemini message received. Keys: ${message.keys().asSequence().toList()}"
-                    )
-
-                    handleServerMessage(message)
+                    handleServerMessage(JSONObject(text))
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error processing Gemini message", e)
-                    postStatus("Received an unreadable Live response.")
+                    Log.e(TAG, "Error processing Gemini text frame", e)
                 }
+            }
+
+            override fun onMessage(
+                webSocket: WebSocket,
+                bytes: okio.ByteString
+            ) {
+                Log.w(
+                    TAG,
+                    "Gemini BINARY frame received: ${bytes.size} bytes"
+                )
             }
 
             override fun onFailure(
@@ -250,9 +253,7 @@ class GeminiVoiceSession(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.w(TAG, "Gemini WebSocket closed. Code=$code, reason=$reason")
-                if (active.get()) {
-                    fail("Gemini Live disconnected: $reason")
-                }
+                if (active.get()) fail("Gemini Live disconnected: $reason")
             }
         })
     }
@@ -262,7 +263,6 @@ class GeminiVoiceSession(
             val error = message.optJSONObject("error")
             val detail = error?.optString("message")
                 ?: message.optString("error")
-
             Log.e(TAG, "Gemini server error: $detail")
             fail("Gemini rejected the session: $detail")
             return
@@ -279,7 +279,6 @@ class GeminiVoiceSession(
 
         if (content.optBoolean("interrupted")) {
             playbackEpoch.incrementAndGet()
-
             try {
                 player?.pause()
                 player?.flush()
@@ -287,7 +286,6 @@ class GeminiVoiceSession(
             } catch (e: Exception) {
                 Log.w(TAG, "Could not flush audio playback", e)
             }
-
             postStatus("Listening. Go ahead.")
         }
 
@@ -297,16 +295,11 @@ class GeminiVoiceSession(
         if (parts != null) {
             for (i in 0 until parts.length()) {
                 val part = parts.optJSONObject(i) ?: continue
-
                 val inline = part.optJSONObject("inlineData")
                     ?: part.optJSONObject("inline_data")
                     ?: continue
-
                 val encoded = inline.optString("data")
-
-                if (encoded.isNotBlank()) {
-                    playAudio(encoded)
-                }
+                if (encoded.isNotBlank()) playAudio(encoded)
             }
         }
 
@@ -319,7 +312,6 @@ class GeminiVoiceSession(
 
     private fun startAudio() {
         if (!active.get() || !ready.compareAndSet(false, true)) return
-
         Log.i(TAG, "Starting microphone and speaker")
 
         try {
@@ -329,7 +321,6 @@ class GeminiVoiceSession(
             audioManager = manager
             previousAudioMode = manager.mode
             previousSpeakerState = manager.isSpeakerphoneOn
-
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             manager.isSpeakerphoneOn = true
 
@@ -428,7 +419,6 @@ class GeminiVoiceSession(
                 input.recordingState == AudioRecord.RECORDSTATE_RECORDING
             ) {
                 val count = input.read(buffer, 0, buffer.size)
-
                 if (count <= 0) continue
 
                 val audio = Base64.encodeToString(
@@ -447,16 +437,11 @@ class GeminiVoiceSession(
                         )
                     )
 
-                if (active.get()) {
-                    socket?.send(packet.toString())
-                }
+                if (active.get()) socket?.send(packet.toString())
             }
         } catch (e: Exception) {
             Log.e(TAG, "Microphone streaming failed", e)
-
-            if (active.get()) {
-                fail("Microphone streaming failed: ${e.message}")
-            }
+            if (active.get()) fail("Microphone streaming failed: ${e.message}")
         }
     }
 
@@ -490,7 +475,6 @@ class GeminiVoiceSession(
                         bytes.size - offset,
                         AudioTrack.WRITE_BLOCKING
                     )
-
                     if (written <= 0) break
                     offset += written
                 }
@@ -511,10 +495,7 @@ class GeminiVoiceSession(
 
         Log.e(TAG, "Session failed: $message")
         handler.removeCallbacks(setupTimeoutRunnable)
-
-        handler.post {
-            onError(message)
-        }
+        handler.post { onError(message) }
 
         releaseAudio()
         socket?.cancel()
@@ -574,8 +555,8 @@ class GeminiVoiceSession(
 
         Log.i(TAG, "Stopping Gemini Live session")
         handler.removeCallbacks(setupTimeoutRunnable)
-
         playbackEpoch.incrementAndGet()
+
         socket?.close(1000, "JARVIS session stopped")
         socket = null
 
